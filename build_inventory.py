@@ -40,6 +40,7 @@ def github_forks():
         "User-Agent": "fork-sync",
     }
     forks = []
+    skipped_big = []
     for page in range(1, 101):
         url = (
             "https://api.github.com/user/repos?per_page=100"
@@ -54,6 +55,8 @@ def github_forks():
                 continue
             size_bytes = int(repo.get("size") or 0) * 1024
             if size_bytes >= LIMIT_BYTES:
+                print(f'SKIP-BIG {repo["full_name"]} sizeGB={size_bytes/1024**3:.1f} exceeds limit {LIMIT_BYTES/1024**3:.0f}GiB', flush=True)
+                skipped_big.append(repo['full_name'])
                 continue
             forks.append(
                 {
@@ -67,6 +70,8 @@ def github_forks():
         if len(batch) < 100:
             break
         time.sleep(0.2)
+    if skipped_big:
+        print(f"WARNING skipped oversize forks: {", ".join(skipped_big)}", flush=True)
     return forks
 
 

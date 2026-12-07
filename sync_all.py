@@ -8,6 +8,7 @@ import urllib.parse
 from pathlib import Path
 
 TOKEN = os.environ["GITLAB_TOKEN"]
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("SYNC_PAT")
 GITLAB_NAMESPACE = os.environ.get("GITLAB_NAMESPACE", "uni.universefire")
 TIMEOUT = 900
 WORK = Path("repos")
@@ -122,6 +123,14 @@ def ensure_project(repo):
     return repo
 
 
+def github_clone_url(url):
+    if GITHUB_TOKEN and "github.com" in url:
+        parsed = urllib.parse.urlparse(url)
+        authed = parsed._replace(netloc=f"x-access-token:{GITHUB_TOKEN}@github.com")
+        return urllib.parse.urlunparse(authed)
+    return url
+
+
 def sync_lfs(path, gitlab):
     good, output = run(["git", "-C", str(path), "lfs", "fetch", "--all", "origin"], timeout=3600)
     if not good:
@@ -130,6 +139,14 @@ def sync_lfs(path, gitlab):
     if not good:
         return False, f"lfs push: {output[:200]}"
     return True, ""
+
+
+def redact(text):
+    out = text or ""
+    for secret in (TOKEN, GITHUB_TOKEN):
+        if secret:
+            out = out.replace(secret, "***")
+    return out
 
 
 def run(args, cwd=None, timeout=TIMEOUT):
@@ -142,7 +159,7 @@ def run(args, cwd=None, timeout=TIMEOUT):
             timeout=timeout,
             text=True,
         )
-        return result.returncode == 0, result.stdout.replace(TOKEN, "***").strip()
+        return result.returncode == 0, redact(result.stdout).strip()
     except subprocess.TimeoutExpired:
         return False, f"timeout after {timeout}s"
 
@@ -153,28 +170,38 @@ def main():
     inventory = json.loads(Path(sys.argv[1]).read_text())
     ok = 0
     failed = 0
+    failures = []
     for repo in inventory:
-        repo = ensure_project(repo)
+        try:
+            repo = ensure_project(repo)
+        except Exception as exc:
+            failed += 1
+            failures.append(repo.get("gitlab_path", "?"))
+            print(f"FAIL ensure_project {repo.get('gitlab_path', '?')}: {redact(str(exc))[:200]}", flush=True)
+            continue
         rid = str(repo["gitlab_id"])
         if rid in SKIP:
+            print(f"SKIP {rid} {repo['gitlab_path']} (skip.txt)", flush=True)
             continue
         name = repo["github_url"].rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
-        path = WORK / name
+        path = WORK / repo["gitlab_path"].split("/", 1)[-1]
         gitlab = f"https://oauth2:{TOKEN}@gitlab.com/{repo['gitlab_path']}.git"
 
         if not (path / "HEAD").exists():
             if path.exists():
                 subprocess.run(["rm", "-rf", str(path)], check=False)
-            good, output = run(["git", "clone", "--mirror", "--quiet", repo["github_url"], str(path)])
+            good, output = run(["git", "clone", "--mirror", "--quiet", github_clone_url(repo["github_url"]), str(path)])
             if not good:
                 print(f"FAIL {rid} {repo['gitlab_path']} clone: {output[:200]}", flush=True)
                 failed += 1
+                failures.append(repo["gitlab_path"])
                 continue
 
         good, output = run(["git", "-C", str(path), "fetch", "--prune", "--quiet", "origin"])
         if not good:
             print(f"FAIL {rid} {repo['gitlab_path']} fetch: {output[:200]}", flush=True)
             failed += 1
+            failures.append(repo["gitlab_path"])
             continue
 
         good, output = run(["git", "-C", str(path), "push", "--mirror", "--force", "--quiet", gitlab])
@@ -187,12 +214,18 @@ def main():
         if not good:
             print(f"FAIL {rid} {repo['gitlab_path']} push: {output[:200]}", flush=True)
             failed += 1
+            failures.append(repo["gitlab_path"])
             continue
 
         ok += 1
         print(f"OK {rid} {repo['gitlab_path']}", flush=True)
 
     print(f"DONE ok={ok} failed={failed}", flush=True)
+    if failures:
+        print("FAILED: " + ", ".join(failures), flush=True)
+    # A green run must mean every mirror succeeded. Exit non-zero on any
+    # failure so GitHub surfaces it instead of silently reporting success.
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
